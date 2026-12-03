@@ -145,8 +145,9 @@ def run(model: VisionModel, *, names: list[str], evaluation="development", data_
                     encoder = ade20k.preflight(model, execution, Path(manifest["source_root"]), training[0], task)
                     online_encoders[identifier] = encoder
                     width = encoder.shape[0]
-                    # Winner, active candidate and atomic copy, including BN buffers.
-                    planned_probes += 3 * (4 * (task["classes"] * (width + 1) + 4 * width) + 65536)
+                    # A best head per candidate and one atomic replacement, including BN buffers.
+                    candidate_count = len(task["probe"]["learning_rates"]) * len(task["probe"]["weight_decays"])
+                    planned_probes += (candidate_count + 1) * (4 * (task["classes"] * (width + 1) + 4 * width) + 65536)
                     continue
                 selection = read_selection(work / "probes" / probe_identity(task, manifest, metadata)) if task["kind"] != "correspondence" else None
                 if task["kind"] == "correspondence":

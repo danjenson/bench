@@ -112,6 +112,27 @@ def test_sliding_logits_are_averaged_before_original_resolution_argmax():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("shape", [(8, 4), (4, 8)])
+def test_batched_windows_keep_each_crop_and_transform_paired(shape):
+    task = {**recipes()["ade20k"], "canvas": 4, "evaluation_stride": 2, "classes": 2}
+    pixels = torch.linspace(-1, 1, shape[0] * shape[1]).reshape(1, *shape).expand(3, *shape)
+    batch_sizes = []
+
+    def encode(images, valid, transforms, ids):
+        batch_sizes.append(len(ids))
+        values = F.avg_pool2d(images[:, :1], 2)
+        return {"values": torch.cat((values, -values), 1), "grid_to_original": transforms}
+
+    original = (shape[0] + 3, shape[1] + 5)
+    expected = ade20k.predict(encode, torch.nn.Identity(), pixels, original, "example", task)
+    assert batch_sizes == [1, 1, 1]
+    batch_sizes.clear()
+    windows = ade20k.encoded_windows(encode, pixels, "example", task, 2)
+    actual = ade20k.winning_classes(torch.nn.Identity(), windows, shape, original, 2)
+    assert torch.equal(actual, expected.argmax(0))
+    assert batch_sizes == [2, 1]
+
+
 def test_reference_schedule_has_1500_step_warmup_and_cosine_tail():
     recipe = recipes()["ade20k"]["probe"]
     # Values independently checked against the pinned upstream scheduler.
@@ -227,11 +248,45 @@ def test_best_validation_checkpoint_is_retained_instead_of_last(ade_data, tmp_pa
     execution = bench.Execution(device="cpu", workers=0, progress=False)
     encoder = ade20k.preflight(SpatialAdapter(), execution, source, training[0], task)
     scores = iter([80., 60.])
-    monkeypatch.setattr(ade20k, "score", lambda *args, **kwargs: ({"score": next(scores)}, []))
+    monkeypatch.setattr(ade20k, "score_heads", lambda *args, **kwargs: ([{"score": next(scores)}], []))
     destination = tmp_path / "head.pt"
     selected = ade20k.train_candidate(encoder, training, development, source, task, 3, .01, .001, destination, None)
     assert selected["development_score"] == 80. and selected["updates"] == 2
     assert torch.load(destination, weights_only=True)["norm.num_batches_tracked"] == 2
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA integration job")])])
+def test_shared_candidates_match_individual_fits_and_reduce_extractions(ade_data, tmp_path, device):
+    from pathlib import Path
+    from bench.prepare import load_prepared
+
+    root, task = ade_data
+    manifest, training = load_prepared(root, task, "train")
+    _, development = load_prepared(root, task, "development")
+    source = Path(manifest["source_root"])
+    execution = bench.Execution(device=device, workers=0, batch_size=2, progress=False)
+    adapter = SpatialAdapter().to(device)
+    split = ade20k.preflight(adapter, execution, source, training[0], task)
+    shared = ade20k.preflight(adapter, execution, source, training[0], task)
+    settings = [(.001, .1, tmp_path / "first.pt"), (.01, .001, tmp_path / "second.pt")]
+    together = ade20k.train_candidates(shared, training, development, source, task, 3, settings, None)
+    for result, (rate, decay, path) in zip(together, settings):
+        single_path = tmp_path / ("single-" + path.name)
+        separate = ade20k.train_candidate(split, training, development, source, task, 3, rate, decay, single_path, None)
+        for key in ("updates", "training_loss", "development_score", "learning_rate", "weight_decay"):
+            assert result[key] == separate[key]
+        params = torch.load(path, weights_only=True)
+        reference = torch.load(single_path, weights_only=True)
+        for key in params:
+            torch.testing.assert_close(params[key], reference[key], rtol=0, atol=0)
+    assert shared.reused == shared.examples - 1 == split.examples - shared.examples
+
+
+def test_argmax_across_class_blocks_keeps_first_class_on_ties(monkeypatch):
+    blocks = [(0, torch.tensor([[[3., -1.]], [[1., 2.]]])),
+              (2, torch.tensor([[[3., 4.]], [[2., 0.]]]))]
+    monkeypatch.setattr(ade20k, "merged_logits", lambda *args: iter(blocks))
+    assert ade20k.winning_classes(None, None, (1, 2), (1, 2), 4).tolist() == [[0, 2]]
 
 
 def test_worker_count_does_not_change_augmented_training_views(ade_data):

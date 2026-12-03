@@ -3,7 +3,10 @@
 import hashlib
 import math
 import time
-from itertools import product
+from copy import deepcopy
+from dataclasses import dataclass
+from itertools import batched, product
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -118,7 +121,7 @@ class LinearHead(nn.Module):
 class Encoder:
     def __init__(self, model, execution):
         self.model, self.execution = model, execution
-        self.examples, self.seconds, self.costs = 0, 0.0, {}
+        self.examples, self.reused, self.seconds, self.costs = 0, 0, 0.0, {}
         self.shape, self.dtype = None, None
 
     def __call__(self, images, valid, transforms, ids):
@@ -139,7 +142,7 @@ class Encoder:
         return values
 
     def report(self):
-        return {"extracted_examples": self.examples, "reused_examples": 0, "total_seconds": self.seconds,
+        return {"extracted_examples": self.examples, "reused_examples": self.reused, "total_seconds": self.seconds,
                 "cost_unit": "encoder-input-view", "costs": {name: {**item, "mean": item["sum"] / item["count"]} for name, item in self.costs.items()}}
 
 
@@ -158,40 +161,89 @@ def window_input(pixels, box):
     return crop[None], torch.ones((1, 1, *crop.shape[-2:]), dtype=torch.bool), transform[None]
 
 
+def encoded_windows(encoder, pixels, sample_id, task, batch_size):
+    height, width = pixels.shape[-2:]
+    boxes = window_boxes(height, width, task["canvas"], task["evaluation_stride"])
+    windows = []
+    for group in batched(boxes, batch_size):
+        crops, masks, transforms = zip(*(window_input(pixels, box) for box in group))
+        transforms = torch.cat(transforms)
+        features = encoder(torch.cat(crops), torch.cat(masks), transforms, [sample_id] * len(group))
+        values = features["values"].float()
+        windows.append((group, values, features["grid_to_original"], transforms.to(values.device)))
+    return windows
+
+
+def merged_logits(head, windows, size, original_shape, classes):
+    """Yield consecutive FP32 class blocks; a panorama need not fit all 150 maps on the GPU."""
+    head.eval()
+    counts = windows[0][1].new_zeros(size)
+    predictions = []
+    for boxes, values, grids, transforms in windows:
+        for box, coarse, grid, transform in zip(boxes, head(values), grids, transforms, strict=True):
+            top, bottom, left, right = box
+            counts[top:bottom, left:right] += 1
+            predictions.append((box, coarse, grid, transform))
+
+    # Bound each full-image or original-resolution allocation to 128 MiB (or one class).
+    block_size = max(1, (128 << 20) // (4 * max(math.prod(size), math.prod(original_shape))))
+    for start in range(0, classes, block_size):
+        stop = min(start + block_size, classes)
+        logits = counts.new_zeros((stop - start, *size))
+        for (top, bottom, left, right), coarse, grid, transform in predictions:
+            dense = logits_on_canvas(coarse[start:stop], grid, transform, (bottom - top, right - left))
+            logits[:, top:bottom, left:right] += dense
+        logits /= counts
+        yield start, F.interpolate(logits[None], size=original_shape, mode="bilinear", align_corners=False)[0]
+
+
 @torch.no_grad()
 def predict(encoder, head, pixels, original_shape, sample_id, task):
-    height, width = pixels.shape[-2:]
-    # Keep full-image aggregation on the host; only one window's logits is on GPU.
-    logits = torch.zeros((task["classes"], height, width), dtype=torch.float32)
-    counts = torch.zeros((height, width), dtype=torch.float32)
-    head.eval()
-    for box in window_boxes(height, width, task["canvas"], task["evaluation_stride"]):
-        images, valid, transform = window_input(pixels, box)
-        feature = encoder(images, valid, transform, [sample_id])
-        coarse = head(feature["values"].float())[0]
-        dense = logits_on_canvas(coarse, feature["grid_to_original"][0], transform[0].to(coarse.device), images.shape[-2:]).cpu()
-        top, bottom, left, right = box
-        logits[:, top:bottom, left:right] += dense
-        counts[top:bottom, left:right] += 1
-    logits /= counts
-    return F.interpolate(logits[None], size=original_shape, mode="bilinear", align_corners=False)[0]
+    windows = encoded_windows(encoder, pixels, sample_id, task, 1)
+    return torch.cat([block.cpu() for _, block in merged_logits(head, windows, pixels.shape[-2:], original_shape, task["classes"])])
 
 
-def score(encoder, head, rows, root, task, seed, *, progress=None):
-    intersections = torch.zeros(task["classes"], dtype=torch.int64)
+def winning_classes(head, windows, size, original_shape, classes):
+    best, prediction = None, None
+    for start, logits in merged_logits(head, windows, size, original_shape, classes):
+        value, index = logits.max(0)
+        if best is None:
+            best, prediction = value, index
+        else:
+            # argmax chooses the first class on ties, including across blocks.
+            prediction = torch.where(value > best, start + index, prediction)
+            best = torch.maximum(best, value)
+    return prediction.cpu()
+
+
+@torch.no_grad()
+def score_heads(encoder, heads, rows, root, task, seed, *, progress=None, keep_records=False):
+    classes = task["classes"]
+    intersections = torch.zeros(len(heads), classes, dtype=torch.int64)
     unions = torch.zeros_like(intersections)
     records, eligible_count = [], 0
     with progress_bar(rows, total=len(rows), desc=f"{task['id']} sliding evaluation", unit="image", enabled=progress) as bar:
         for row in bar:
             target = torch.from_numpy(read_mask(contained_path(root, row["mask"]), task))
-            prediction = predict(encoder, head, evaluation_image(root, row, task), target.shape, row["id"], task).argmax(0)
-            intersection, union, eligible = segmentation_counts(prediction, target, task["classes"])
-            intersections += intersection
-            unions += union
+            pixels = evaluation_image(root, row, task)
+            windows = encoded_windows(encoder, pixels, row["id"], task, encoder.execution.batch_size)
+            encoder.reused += (len(heads) - 1) * sum(len(group) for group, *_ in windows)
+            for i, head in enumerate(heads):
+                prediction = winning_classes(head, windows, pixels.shape[-2:], target.shape, classes)
+                intersection, union, eligible = segmentation_counts(prediction, target, classes)
+                intersections[i] += intersection
+                unions[i] += union
+                if keep_records:
+                    records.append({"id": row["id"], "seed": seed, "intersection": intersection.tolist(), "union": union.tolist(),
+                                    "eligible_pixels": eligible, "prediction_sha256": hashlib.sha256(prediction.numpy().astype(np.uint8).tobytes()).hexdigest()})
             eligible_count += eligible
-            records.append({"id": row["id"], "seed": seed, "intersection": intersection.tolist(), "union": union.tolist(),
-                            "eligible_pixels": eligible, "prediction_sha256": hashlib.sha256(prediction.numpy().astype(np.uint8).tobytes()).hexdigest()})
-    return {"seed": seed, "score": miou(intersections, unions), "sample_count": len(rows), "eligible_count": eligible_count}, records
+    return [{"seed": seed, "score": miou(i, u), "sample_count": len(rows), "eligible_count": eligible_count}
+            for i, u in zip(intersections, unions)], records
+
+
+def score(encoder, head, rows, root, task, seed, *, progress=None):
+    (result,), records = score_heads(encoder, [head], rows, root, task, seed, progress=progress, keep_records=True)
+    return result, records
 
 
 def learning_rate_scale(update, recipe):
@@ -217,39 +269,69 @@ def backward_pixels(coarse, transforms, labels, canvas_transforms):
     return total
 
 
-def train_candidate(encoder, training, development, root, task, width, rate, decay, destination, storage):
+@dataclass
+class Candidate:
+    rate: float
+    decay: float
+    destination: Path
+    head: LinearHead
+    optimizer: torch.optim.AdamW
+    loss: float = 0.
+    best: dict | None = None
+
+
+def train_candidates(encoder, training, development, root, task, width, settings, storage):
     recipe, execution = task["probe"], encoder.execution
-    seed = recipe["seeds"][0]
+    seed, device = recipe["seeds"][0], torch.device(execution.device)
     with adapter_mode(encoder.model):
         torch.manual_seed(seed)
-        head = LinearHead(width, task["classes"], recipe["dropout"], execution.device)
-        optimizer = torch.optim.AdamW(head.parameters(), lr=rate, weight_decay=decay, betas=tuple(recipe["betas"]), eps=recipe["epsilon"], foreach=False, fused=False)
+        initial = LinearHead(width, task["classes"], recipe["dropout"], device)
+        candidates = []
+        for rate, decay, destination in settings:
+            head = deepcopy(initial)
+            optimizer = torch.optim.AdamW(head.parameters(), lr=rate, weight_decay=decay, betas=tuple(recipe["betas"]), eps=recipe["epsilon"], foreach=False, fused=False)
+            candidates.append(Candidate(rate, decay, destination, head, optimizer))
+        heads = [candidate.head for candidate in candidates]
+        rng = torch.default_generator if device.type == "cpu" else torch.cuda.default_generators[
+            torch.cuda.current_device() if device.index is None else device.index]
         loader = DataLoader(TrainingImages(root, training, task, seed), batch_sampler=training_batches(len(training), recipe, seed),
                             num_workers=execution.workers, generator=torch.Generator().manual_seed(seed))
-        best = None
-        with progress_bar(loader, total=recipe["updates"], desc=f"{task['id']} lr={rate:g} wd={decay:g}", unit="update", enabled=execution.progress) as bar:
+        with progress_bar(loader, total=recipe["updates"], desc=f"{task['id']} fit {len(heads)} heads", unit="update", enabled=execution.progress) as bar:
             for step, (images, valid, transforms, labels, ids) in enumerate(bar):
-                head.train()
                 features = []
                 for offset in range(0, len(ids), execution.batch_size):
                     end = offset + execution.batch_size
                     features.append(encoder(images[offset:end], valid[offset:end], transforms[offset:end], ids[offset:end]))
+                encoder.reused += (len(heads) - 1) * len(ids)
                 values = torch.cat([item["values"] for item in features]).float()
                 geometry = torch.cat([item["grid_to_original"] for item in features])
-                for group in optimizer.param_groups:
-                    group["lr"] = rate * learning_rate_scale(step, recipe)
-                optimizer.zero_grad(set_to_none=True)
-                loss = backward_pixels(head(values), geometry, labels.to(execution.device), transforms.to(execution.device))
-                optimizer.step()
+                labels, transforms = labels.to(device), transforms.to(device)
+                # Every serial candidate starts with the same seed. Replay its dropout draw.
+                dropout_state = rng.get_state()
+                for i, candidate in enumerate(candidates):
+                    if i:
+                        rng.set_state(dropout_state)
+                    candidate.head.train()
+                    for group in candidate.optimizer.param_groups:
+                        group["lr"] = candidate.rate * learning_rate_scale(step, recipe)
+                    candidate.optimizer.zero_grad(set_to_none=True)
+                    candidate.loss = backward_pixels(candidate.head(values), geometry, labels, transforms)
+                    candidate.optimizer.step()
                 if (step + 1) % recipe["evaluation_interval"] == 0 or step + 1 == recipe["updates"]:
-                    measured, _ = score(encoder, head, development, root, task, seed, progress=execution.progress)
-                    if best is None or measured["score"] > best["development_score"]:
-                        best = {"seed": seed, "updates": step + 1, "learning_rate": rate, "weight_decay": decay,
-                                "development_score": measured["score"], "training_loss": loss,
-                                "probe_parameters": sum(value.numel() for value in head.parameters()), "head_file": destination.name}
-                        save_tensors(destination, {name: value.detach().cpu() for name, value in head.state_dict().items()}, storage=storage)
-        best["head_sha256"] = file_digest(destination)
-        return best
+                    measured, _ = score_heads(encoder, heads, development, root, task, seed, progress=execution.progress)
+                    for candidate, result in zip(candidates, measured, strict=True):
+                        if candidate.best is None or result["score"] > candidate.best["development_score"]:
+                            candidate.best = {"seed": seed, "updates": step + 1, "learning_rate": candidate.rate, "weight_decay": candidate.decay,
+                                      "development_score": result["score"], "training_loss": candidate.loss,
+                                      "probe_parameters": sum(p.numel() for p in candidate.head.parameters()), "head_file": candidate.destination.name}
+                            save_tensors(candidate.destination, {k: v.detach().cpu() for k, v in candidate.head.state_dict().items()}, storage=storage)
+        for candidate in candidates:
+            candidate.best["head_sha256"] = file_digest(candidate.destination)
+        return [candidate.best for candidate in candidates]
+
+
+def train_candidate(encoder, training, development, root, task, width, rate, decay, destination, storage):
+    return train_candidates(encoder, training, development, root, task, width, [(rate, decay, destination)], storage)[0]
 
 
 def preflight(model, execution, root, row, task):
@@ -266,17 +348,14 @@ def run_probe(model, execution, root, training, development, scoring, task, dire
     selection = read_selection(directory)
     reused = selection is not None
     if selection is None:
-        candidates, winner = [], None
         for path in directory.glob("*.pt"):
             remove(path, storage=storage)
-        for index, (rate, decay) in enumerate(product(task["probe"]["learning_rates"], task["probe"]["weight_decays"])):
-            candidate = train_candidate(encoder, training, development, root, task, encoder.shape[0], rate, decay, directory / f"candidate-{index}.pt", storage)
-            candidates.append(candidate)
-            if winner is None or (-candidate["development_score"], candidate["updates"]) < (-winner["development_score"], winner["updates"]):
-                if winner is not None:
-                    remove(directory / winner["head_file"], storage=storage)
-                winner = candidate
-            else:
+        grid = product(task["probe"]["learning_rates"], task["probe"]["weight_decays"])
+        settings = [(r, d, directory / f"candidate-{i}.pt") for i, (r, d) in enumerate(grid)]
+        candidates = train_candidates(encoder, training, development, root, task, encoder.shape[0], settings, storage)
+        winner = min(candidates, key=lambda c: (-c["development_score"], c["updates"]))
+        for candidate in candidates:
+            if candidate is not winner:
                 remove(directory / candidate["head_file"], storage=storage)
         selection = {"identity": directory.name, "shape": encoder.shape, "dtype": encoder.dtype,
                      "normalization_sha256": None, "normalization": "trained-batchnorm-in-head",
@@ -299,6 +378,6 @@ def run_probe(model, execution, root, training, development, scoring, task, dire
                "seed_results": [measured], "sample_count": len(scoring), "feature_shape": selection["shape"], "feature_dtype": selection["dtype"],
                "diagnostics": {"status": "not_computed", "reason": "online augmented features; no fixed training bank"},
                "extraction_costs": scoring_usage["costs"], "extraction_seconds": fitting_usage["total_seconds"] + scoring_usage["total_seconds"],
-               "extraction_usage": {"extracted_examples": fitting_usage["extracted_examples"] + scoring_usage["extracted_examples"], "reused_examples": 0},
+               "extraction_usage": {"extracted_examples": fitting_usage["extracted_examples"] + scoring_usage["extracted_examples"], "reused_examples": fitting_usage["reused_examples"]},
                "extraction_work": [{"scope": "preflight-and-selection", **fitting_usage}, {"scope": "scoring", **scoring_usage}]}
     return {"miou": measured["score"]}, records, details
